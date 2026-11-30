@@ -106,7 +106,7 @@ export function mapApiDayToDayMenu(apiDay: any, todayKey: string, tomorrowKey: s
   };
 }
 
-export const CACHE_VERSION = 'v5_november_2026_menu';
+export const CACHE_VERSION = 'v6_december_2026_menu';
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour TTL for background sync revalidation
 
 /**
@@ -185,17 +185,56 @@ export async function syncMenusFromApi(refDate: Date = getISTDate(), messType: s
 }
 
 /**
+ * Loads a single calendar month from Dexie cache or syncs it from the API.
+ */
+async function loadOrSyncMonth(
+  refDate: Date,
+  messType: string,
+  todayKey: string,
+  tomorrowKey: string
+): Promise<DayMenu[]> {
+  const monthPrefix = formatDateKey(refDate).substring(0, 7); // "YYYY-MM"
+
+  const cachedRecords = await db.menus
+    .where('messType')
+    .equals(messType)
+    .filter((rec) => rec.date.startsWith(monthPrefix))
+    .sortBy('date');
+
+  if (cachedRecords.length > 0) {
+    const cachedDayMenus: DayMenu[] = cachedRecords.map((rec) => ({
+      date: rec.date,
+      dayName: rec.dayName,
+      isToday: rec.date === todayKey,
+      isTomorrow: rec.date === tomorrowKey,
+      meals: ensureDynamicMealTimings(rec.meals, rec.date),
+    }));
+
+    // Background revalidation only if online and TTL has elapsed
+    const lastSyncRecord = await db.metadata.get(`lastSync_${messType}`);
+    const lastSyncTime = lastSyncRecord?.value ? new Date(lastSyncRecord.value).getTime() : 0;
+    const isStale = Date.now() - lastSyncTime > CACHE_TTL_MS;
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine;
+
+    if (isStale && isOnline) {
+      syncMenusFromApi(refDate, messType).catch(() => { });
+    }
+
+    return cachedDayMenus;
+  }
+
+  return syncMenusFromApi(refDate, messType);
+}
+
+/**
  * Retrieves the schedule for a given date and mess type (Local-first: IndexedDB -> Network Sync).
- * Uses local cache directly and only fetches if cache is missing or stale.
+ * Falls back to the next month if the current month has no published menu or cannot be fetched.
  */
 export async function getWeekSchedule(
   refDate: Date = getISTDate(),
   messType: string = 'Veg Mess'
 ): Promise<DayMenu[]> {
   await clearStaleCache();
-
-  const targetDateKey = formatDateKey(refDate);
-  const targetMonthPrefix = targetDateKey.substring(0, 7); // "YYYY-MM"
 
   const todayDate = getISTDate();
   const todayKey = formatDateKey(todayDate);
@@ -204,37 +243,18 @@ export async function getWeekSchedule(
   const tomorrowKey = formatDateKey(tomorrowObj);
 
   try {
-    // 1. Check Dexie IndexedDB cache first for this messType and month
-    const cachedRecords = await db.menus
-      .where('messType')
-      .equals(messType)
-      .filter((rec) => rec.date.startsWith(targetMonthPrefix))
-      .sortBy('date');
-
-    if (cachedRecords.length > 0) {
-      const cachedDayMenus: DayMenu[] = cachedRecords.map((rec) => ({
-        date: rec.date,
-        dayName: rec.dayName,
-        isToday: rec.date === todayKey,
-        isTomorrow: rec.date === tomorrowKey,
-        meals: ensureDynamicMealTimings(rec.meals, rec.date),
-      }));
-
-      // Background revalidation only if TTL has elapsed
-      const lastSyncRecord = await db.metadata.get(`lastSync_${messType}`);
-      const lastSyncTime = lastSyncRecord?.value ? new Date(lastSyncRecord.value).getTime() : 0;
-      const isStale = Date.now() - lastSyncTime > CACHE_TTL_MS;
-
-      if (isStale) {
-        syncMenusFromApi(refDate, messType).catch(() => { });
+    try {
+      const currentMonthDays = await loadOrSyncMonth(refDate, messType, todayKey, tomorrowKey);
+      if (currentMonthDays.length > 0) {
+        return currentMonthDays;
       }
-
-      return cachedDayMenus;
+    } catch (currentMonthErr) {
+      console.warn('[menuRepository] Current month unavailable, checking next month:', currentMonthErr);
     }
 
-    // 2. If IndexedDB empty, perform 1 sync for the complete month and cache
-    const freshDays = await syncMenusFromApi(refDate, messType);
-    return freshDays;
+    // If current month has been cleared/replaced (or offline before rollover), load/sync next month
+    const nextMonthDate = new Date(refDate.getFullYear(), refDate.getMonth() + 1, 1);
+    return await loadOrSyncMonth(nextMonthDate, messType, todayKey, tomorrowKey);
   } catch (err) {
     console.warn('[menuRepository] Menu unavailable:', err);
     return [];
@@ -289,6 +309,9 @@ export async function getDayMenu(
 export async function prefetchAllMessPlans(refDate: Date = getISTDate()): Promise<void> {
   const plans = ['Veg Mess', 'Special Mess'];
   const targetMonthPrefix = formatDateKey(refDate).substring(0, 7);
+  const nextMonthDate = new Date(refDate.getFullYear(), refDate.getMonth() + 1, 1);
+  const nextMonthPrefix = formatDateKey(nextMonthDate).substring(0, 7);
+
   for (const plan of plans) {
     try {
       const count = await db.menus
@@ -298,7 +321,17 @@ export async function prefetchAllMessPlans(refDate: Date = getISTDate()): Promis
         .count();
 
       if (count === 0) {
-        await syncMenusFromApi(refDate, plan);
+        const synced = await syncMenusFromApi(refDate, plan);
+        if (synced.length === 0) {
+          const nextCount = await db.menus
+            .where('messType')
+            .equals(plan)
+            .filter((rec) => rec.date.startsWith(nextMonthPrefix))
+            .count();
+          if (nextCount === 0) {
+            await syncMenusFromApi(nextMonthDate, plan);
+          }
+        }
       }
     } catch {
       // Quiet background fallback
